@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -44,6 +45,8 @@ class ColumnConfig:
 def load_snapshots(path: str | Path, sheet_name: str | int | None = None) -> pd.DataFrame:
     """Load a daily snapshot table from xlsx, csv, tsv, or parquet."""
     input_path = Path(path)
+    if not input_path.exists():
+        raise FileNotFoundError(f"Input file does not exist: {input_path}")
     suffix = input_path.suffix.lower()
 
     try:
@@ -62,7 +65,7 @@ def load_snapshots(path: str | Path, sheet_name: str | int | None = None) -> pd.
                 "Could not read the Excel workbook. For large daily snapshots, export the "
                 "source sheet to CSV or parquet and rerun with --input pointing there."
             ) from exc
-        raise
+        raise RuntimeError(f"Could not read snapshot file {input_path}: {exc}") from exc
 
     raise ValueError(f"Unsupported input extension: {input_path.suffix}")
 
@@ -122,6 +125,8 @@ def prepare_snapshots(
     snapshots = df.copy()
     snapshots[columns.snapshot_date] = pd.to_datetime(snapshots[columns.snapshot_date], errors="coerce")
     snapshots[columns.day_of_journey] = pd.to_numeric(snapshots[columns.day_of_journey], errors="coerce")
+    if columns.days_inactive and columns.days_inactive in snapshots.columns:
+        snapshots[columns.days_inactive] = pd.to_numeric(snapshots[columns.days_inactive], errors="coerce")
 
     if snapshots[columns.snapshot_date].isna().any():
         bad_count = int(snapshots[columns.snapshot_date].isna().sum())
@@ -155,6 +160,8 @@ def first_stage_entries(
 ) -> pd.DataFrame:
     """Reduce daily snapshots to one row per user with first entry into each stage."""
     rows: list[dict[str, object]] = []
+    if snapshots.empty:
+        return pd.DataFrame(rows)
     cutoff_date = snapshots[columns.snapshot_date].max()
 
     for user_id, user_rows in snapshots.groupby(columns.user_id, sort=False):
@@ -324,6 +331,18 @@ def classify_user_paths(
         rows.append(row)
 
     user_paths = pd.DataFrame(rows)
+    if user_paths.empty:
+        summary_columns = [
+            "path",
+            "starting_category",
+            "final_category",
+            "max_category",
+            "has_skip_up",
+            "has_regression",
+            "returns_from_inactive",
+            "users",
+        ]
+        return user_paths, pd.DataFrame(columns=summary_columns)
     path_summary = (
         user_paths.groupby(
             ["path", "starting_category", "final_category", "max_category", "has_skip_up", "has_regression", "returns_from_inactive"],
@@ -381,6 +400,8 @@ def build_survival_frame(
         transitions = adjacent_transitions()
 
     rows: list[dict[str, object]] = []
+    if snapshots.empty:
+        return pd.DataFrame(rows)
     cutoff_date = snapshots[columns.snapshot_date].max()
 
     for user_id, user_rows in snapshots.groupby(columns.user_id, sort=False):
@@ -429,6 +450,9 @@ def build_survival_frame(
                 "event_date": endpoint_date if observed else pd.NaT,
                 "event_day_of_journey": endpoint_day if observed else np.nan,
                 "censor_date": pd.NaT if observed else endpoint_date,
+                "entry_time": _duration(
+                    source_row[columns.day_of_journey], source_row[columns.day_of_journey], clock
+                ),
                 "duration": _duration(endpoint_day, source_row[columns.day_of_journey], clock),
                 "clock": clock,
                 "censor_reason": censor_reason,
@@ -450,8 +474,15 @@ def kaplan_meier_curve(
     duration_col: str = "duration",
     event_col: str = "event_observed",
     group_col: str = "transition",
+    entry_col: str = "entry_time",
 ) -> pd.DataFrame:
-    """Compute Kaplan-Meier step points without requiring lifelines."""
+    """Compute Kaplan-Meier step points without requiring lifelines.
+
+    When ``entry_col`` is present each subject enters the risk set at its entry
+    time (delayed entry / left truncation), so a user who begins a transition
+    later in their journey is not treated as at risk before it is observed.
+    Absent the column, every subject is assumed at risk from time 0.
+    """
     curves: list[dict[str, object]] = []
     if survival_rows.empty:
         return pd.DataFrame(
@@ -460,10 +491,15 @@ def kaplan_meier_curve(
 
     for group, group_rows in survival_rows.groupby(group_col, sort=False):
         durations = pd.to_numeric(group_rows[duration_col], errors="coerce")
-        observed = group_rows[event_col].astype(bool)
+        observed = group_rows[event_col].fillna(False).astype(bool)
+        if entry_col in group_rows.columns:
+            entries = pd.to_numeric(group_rows[entry_col], errors="coerce").fillna(0.0)
+        else:
+            entries = pd.Series(0.0, index=group_rows.index)
         valid = durations.notna()
         durations = durations[valid]
         observed = observed[valid]
+        entries = entries[valid]
 
         survival_probability = 1.0
         curves.append(
@@ -478,11 +514,11 @@ def kaplan_meier_curve(
         )
 
         for time in sorted(durations.unique()):
-            at_risk = int((durations >= time).sum())
+            at_risk = int(((entries < time) & (durations >= time)).sum())
             events = int(((durations == time) & observed).sum())
             censored = int(((durations == time) & ~observed).sum())
             if at_risk > 0 and events > 0:
-                survival_probability *= 1.0 - events / at_risk
+                survival_probability *= max(0.0, 1.0 - events / at_risk)
             curves.append(
                 {
                     group_col: group,
@@ -525,7 +561,12 @@ def build_time_varying_cox_rows(
     for user_id, user_rows in snapshots.groupby(columns.user_id, sort=False):
         user_rows = user_rows.sort_values([columns.snapshot_date, columns.day_of_journey], na_position="first").copy()
         for covariate in covariates:
-            user_rows[f"{covariate}_lag"] = pd.to_numeric(user_rows[covariate], errors="coerce").shift(lag_rows)
+            # Lag the covariate to avoid look-ahead, then carry the last observed
+            # value forward so a single missing reading does not drop the event row
+            # (fit_time_varying_cox drops rows with any NaN covariate).
+            user_rows[f"{covariate}_lag"] = (
+                pd.to_numeric(user_rows[covariate], errors="coerce").shift(lag_rows).ffill()
+            )
 
         for source_stage, target_stage in transitions:
             source_rank = STAGE_RANK[source_stage]
@@ -554,10 +595,17 @@ def build_time_varying_cox_rows(
                     source_row[columns.day_of_journey],
                     clock,
                 )
+                is_event = bool(
+                    interval_row.name == endpoint_position and interval_row["_stage_rank"] >= target_rank
+                )
                 if stop <= prior_stop:
-                    continue
+                    # Drop non-advancing intervals, but never lose the event: tied
+                    # journey days would otherwise silently discard the conversion.
+                    if not is_event:
+                        continue
+                    stop = prior_stop + 1e-6
 
-                event = bool(interval_row.name == endpoint_position and interval_row["_stage_rank"] >= target_rank)
+                event = is_event
                 out = {
                     "id": f"{source_stage}->{target_stage}:{user_id}",
                     columns.user_id: user_id,
@@ -588,9 +636,20 @@ def fit_time_varying_cox(
     except ImportError as exc:
         raise RuntimeError("Install lifelines or run without --fit-cox") from exc
 
+    if cox_rows.empty:
+        return pd.DataFrame()
+
     summaries: list[pd.DataFrame] = []
     for transition, rows in cox_rows.groupby("transition", sort=False):
-        model_rows = rows[["id", "start", "stop", "event", *covariates]].dropna()
+        selected = rows[["id", "start", "stop", "event", *covariates]]
+        model_rows = selected.dropna()
+        dropped_events = int(selected["event"].sum()) - int(model_rows["event"].sum())
+        if dropped_events > 0:
+            warnings.warn(
+                f"{transition}: dropped {dropped_events} event row(s) with missing covariates",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         if model_rows["event"].sum() < 5 or model_rows["id"].nunique() < 10:
             continue
         fitter = CoxTimeVaryingFitter()
