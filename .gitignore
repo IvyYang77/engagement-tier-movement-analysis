@@ -1,0 +1,17 @@
+.DS_Store
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local data and generated analysis artifacts
+/*.xlsx
+/*.xls
+/*.csv
+/*.tsv
+/*.parquet
+outputs/
+data/
+/engagement_tier_movement_analysis

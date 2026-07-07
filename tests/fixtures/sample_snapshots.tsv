@@ -1,0 +1,13 @@
+user_id	acct_id	user_category_persona	effective_begin_date	day_of_journey	is_current_record	days_inactive	usage_depth_score	login_frequency_score	feature_adoption_score
+u1	a1	Inactive	2026-01-01		False	0	0.0	0.0	0.0
+u1	a1	New	2026-01-02	1	False	0	0.2	0.1	0.1
+u1	a1	Casual	2026-01-04	3	False	0	0.5	0.4	0.2
+u1	a1	Core	2026-01-06	5	True	0	0.8	0.8	0.7
+u2	a1	New	2026-01-02	1	False	0	0.3	0.2	0.3
+u2	a1	Core	2026-01-03	2	True	0	0.7	0.6	0.5
+u3	a2	New	2026-01-02	1	False	0	0.1	0.1	0.0
+u3	a2	New	2026-01-12	11	True	40	0.1	0.0	0.0
+u4	a3	New	2026-01-02	1	False	0	0.2	0.4	0.1
+u4	a3	Casual	2026-01-03	2	False	0	0.5	0.5	0.4
+u4	a3	Inactive	2026-01-04		False	1	0.0	0.0	0.0
+u4	a3	Casual	2026-01-05	4	True	0	0.6	0.5	0.5
